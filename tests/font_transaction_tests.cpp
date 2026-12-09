@@ -24,6 +24,9 @@ std::set<SDL_Window*> windows;
 std::set<SDL_Renderer*> renderers;
 std::vector<Action> actions;
 std::vector<TextUse> textUses;
+// Real raster surface -> native texture -> successful draw provenance.
+std::map<SDL_Surface*, TextUse> surfaceUses;
+std::map<SDL_Texture*, TextUse> textureUses;
 std::vector<SDL_Color> drawColors;
 std::vector<SDL_Rect> fillRects;
 std::vector<std::array<int,4>> drawLines;
@@ -155,6 +158,10 @@ extern "C" {
 TTF_Font* __real_TTF_OpenFont(const char*,int);
 void __real_TTF_CloseFont(TTF_Font*);
 SDL_Surface* __real_TTF_RenderUTF8_Blended(TTF_Font*,const char*,SDL_Color);
+SDL_Texture* __real_SDL_CreateTextureFromSurface(SDL_Renderer*,SDL_Surface*);
+int __real_SDL_RenderCopy(SDL_Renderer*,SDL_Texture*,const SDL_Rect*,const SDL_Rect*);
+void __real_SDL_DestroyTexture(SDL_Texture*);
+void __real_SDL_FreeSurface(SDL_Surface*);
 int __real_SDL_Init(Uint32);
 void __real_SDL_Quit();
 int __real_TTF_Init();
@@ -203,8 +210,40 @@ void __wrap_TTF_CloseFont(TTF_Font* font) {
 }
 SDL_Surface* __wrap_TTF_RenderUTF8_Blended(TTF_Font* font,const char* text,SDL_Color c) {
     must(liveFonts.count(font),"Render attempted closed or foreign font");
-    textUses.push_back({liveFonts.at(font),text,c});
-    return __real_TTF_RenderUTF8_Blended(font,text,c);
+    auto* surface=__real_TTF_RenderUTF8_Blended(font,text,c);
+    if (surface) {
+        must(!surfaceUses.count(surface),"Already-live native raster surface");
+        surfaceUses.emplace(surface,TextUse{liveFonts.at(font),text,c});
+    }
+    return surface;
+}
+SDL_Texture* __wrap_SDL_CreateTextureFromSurface(SDL_Renderer* renderer,SDL_Surface* surface) {
+    must(surfaceUses.count(surface),"Texture has no real raster provenance");
+    auto* texture=__real_SDL_CreateTextureFromSurface(renderer,surface);
+    if (texture) {
+        must(!textureUses.count(texture),"Already-live native texture");
+        textureUses.emplace(texture,surfaceUses.at(surface));
+    }
+    return texture;
+}
+int __wrap_SDL_RenderCopy(SDL_Renderer* renderer,SDL_Texture* texture,const SDL_Rect* src,const SDL_Rect* dst) {
+    must(textureUses.count(texture),"Draw has no live native texture provenance");
+    const auto& use=textureUses.at(texture);
+    bool live=false;
+    for (const auto& font:liveFonts) if (font.second==use.generation) live=true;
+    must(live && records.at(use.generation).closes==0,"Draw references a closed native font generation");
+    const int result=__real_SDL_RenderCopy(renderer,texture,src,dst);
+    must(result==0,"Real native texture draw failed");
+    textUses.push_back(use);
+    return result;
+}
+void __wrap_SDL_DestroyTexture(SDL_Texture* texture) {
+    must(textureUses.erase(texture)==1,"Unknown or double-destroyed native texture");
+    __real_SDL_DestroyTexture(texture);
+}
+void __wrap_SDL_FreeSurface(SDL_Surface* surface) {
+    must(surfaceUses.erase(surface)==1,"Unknown or double-freed native raster surface");
+    __real_SDL_FreeSurface(surface);
 }
 int __wrap_SDL_Init(Uint32 flags) { const int r=__real_SDL_Init(flags); if (!r) ++sdlBalance; return r; }
 void __wrap_SDL_Quit() { actions.push_back({"SDL_Quit",0}); --sdlBalance; __real_SDL_Quit(); }

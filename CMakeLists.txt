@@ -80,3 +80,17 @@ target_compile_options(config_parser_tests
 add_executable(runtime_instance_guard_tests tests/runtime_instance_guard_tests.cpp)
 target_include_directories(runtime_instance_guard_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(runtime_instance_guard_tests PRIVATE -Wall -Wextra -Wpedantic)
+
+# Additive native cache instrumentation target (GNU/Clang ELF --wrap).
+# No compatibility hints are set here: the runner owns test-process environment.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(renderer_cache_tests
+        tests/renderer_cache_tests.cpp src/SdlRenderer.cpp src/Config.cpp src/DisplayText.cpp)
+    target_include_directories(renderer_cache_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_link_libraries(renderer_cache_tests PRIVATE PkgConfig::SDL2 PkgConfig::SDL2_TTF)
+    target_compile_options(renderer_cache_tests PRIVATE -Wall -Wextra -Wpedantic)
+    foreach(symbol TTF_OpenFont TTF_CloseFont TTF_RenderUTF8_Blended
+            SDL_CreateTextureFromSurface SDL_RenderCopy SDL_DestroyTexture SDL_FreeSurface SDL_DestroyRenderer)
+        target_link_options(renderer_cache_tests PRIVATE "-Wl,--wrap=${symbol}")
+    endforeach()
+endif()

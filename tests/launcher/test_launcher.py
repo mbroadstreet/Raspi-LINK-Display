@@ -1,6 +1,8 @@
 """Dependency-free launcher tests. Run with python3 tests/launcher/test_launcher.py."""
 import contextlib
 import copy
+import gzip
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -33,10 +35,10 @@ class LauncherTests(unittest.TestCase):
 
     def record(self, phase="running"):
         root = SOURCE.parent.parent
-        identity = {"pid": 123, "start_ticks": "456", "executable": str(root / "build/link-pi-display"),
+        identity = {"pid": 123, "start_ticks": "456", "executable": str(root / "bin/link-pi-display"),
                     "exe_device": 2049, "exe_inode": 100, "exe_unlinked": False}
         return {"version": 3, "unit": "raspi-link-display.service", "phase": phase,
-                "spec": {"project": str(root), "binary": identity["executable"], "config": str(root / "config/a.conf"), "windowed": False},
+                "spec": {"project": str(root), "binary": identity["executable"], "config": str(root / "config/profile.conf"), "windowed": False},
                 "desktop": {"DISPLAY": ":0", "XAUTHORITY": "/home/pi/.Xauthority", "XDG_RUNTIME_DIR": "/run/user/1000", "XDG_SESSION_TYPE": "x11"},
                 "session": "A", "provenance": {"kind": "launch", "marker": "a" * 32},
                 "invocation_id": None if phase == "pending" else "b" * 32,
@@ -71,7 +73,7 @@ class LauncherTests(unittest.TestCase):
             stack.enter_context(patch.object(self.m.sys, "platform", "linux"))
             stack.enter_context(patch.object(self.m.os, "getuid", return_value=1000, create=True))
             stack.enter_context(patch.object(self.m, "lifecycle_lock", side_effect=lambda unit: contextlib.nullcontext()))
-            stack.enter_context(patch.object(self.m, "load_settings", return_value={}))
+            stack.enter_context(patch.object(self.m, "load_settings", return_value={"project": str(SOURCE.parent.parent)}))
             stack.enter_context(patch.object(self.m, "validate_spec"))
             stack.enter_context(patch.object(self.m, "desktop_environment", return_value=("A", self.record()["desktop"])))
             stack.enter_context(patch.object(self.m, "unified_cgroup_mount", return_value=SOURCE.parent))
@@ -178,12 +180,12 @@ class LauncherTests(unittest.TestCase):
     def test_spec_absolute_paths_and_spaces(self):
         with tempfile.TemporaryDirectory(prefix="link space ") as d:
             root = Path(d)
-            (root / "build").mkdir()
-            (root / "config" / "presets").mkdir(parents=True)
+            (root / "bin").mkdir()
+            (root / "config").mkdir()
             args = self.m.parser().parse_args(["start", "--project", str(root)])
             spec = self.m.make_spec(args, {})
             self.assertEqual(spec["project"], str(root.resolve()))
-            self.assertEqual(spec["binary"], str(root / "build" / "link-pi-display"))
+            self.assertEqual(spec["binary"], str(root / "bin" / "link-pi-display"))
             self.assertTrue(Path(spec["config"]).is_absolute())
 
     def test_service_arguments_have_safe_policy_and_quoting(self):
@@ -384,7 +386,7 @@ class LauncherTests(unittest.TestCase):
             path = Path(d) / (self.record()["unit"] + ".json")
             self.m.save_state(path, self.record())
             selected = str(Path(d) / "selected-B.conf")
-            args = self.m.parser().parse_args(["start", "--config", selected])
+            args = self.m.parser().parse_args(["start", "--project", str(SOURCE.parent.parent), "--config", selected])
             created = []
             def state(unit):
                 if not created:
@@ -415,7 +417,7 @@ class LauncherTests(unittest.TestCase):
     def test_interruption_after_service_creation_leaves_reconcilable_intent(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / (self.record()["unit"] + ".json")
-            args = self.m.parser().parse_args(["start"])
+            args = self.m.parser().parse_args(["start", "--project", str(SOURCE.parent.parent)])
             created = []
             def state(unit):
                 if not created:
@@ -430,7 +432,7 @@ class LauncherTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     self.m.start(args, {})
                 self.assertEqual(self.m.read_state(path)["phase"], "pending")
-                with patch.object(self.m, "observation_processes", return_value=[]):
+                with patch.object(self.m, "observation_processes", return_value=[]), patch.object(self.m, "mapped_windows", return_value=[]):
                     before = path.read_bytes()
                     result = self.m.status(args.unit)
                     self.assertEqual(result["phase"], "pending")
@@ -994,6 +996,149 @@ class LauncherTests(unittest.TestCase):
             # Compare lifecycle semantics, not two independently sampled clock values.
             stack.enter_context(patch.object(self.m.time, "monotonic", return_value=100.0))
             yield saved, mocks
+
+    def test_is_active_validated_result_classification(self):
+        for state in ("active", "activating", "deactivating", None, "inactive", "failed"):
+            for pids in ([], [123]):
+                with self.subTest(state=state, pids=pids):
+                    expected = 0 if pids or state in ("active", "activating", "deactivating") else 3
+                    self.assertEqual(self.m.active_status_exit_code({"state": state, "owned_pids": pids}), expected)
+        for state in ("unknown", "reloading", "", False, 17):
+            for pids in ([], [123]):
+                with self.subTest(state=state, pids=pids), self.assertRaises(self.m.LaunchError):
+                    self.m.active_status_exit_code({"state": state, "owned_pids": pids})
+
+    def test_is_active_real_observation_active_transitions_and_residuals(self):
+        for state in ("active", "activating", "deactivating", "failed", "inactive", None):
+            with self.subTest(state=state), self.linux_main_context(), self.owned_context(state=self.owned_state(ActiveState=state)), patch.object(self.m, "mapped_windows", return_value=[]), self.output_capture() as (out, err), patch.object(self.m, "lifecycle_lock") as lock, patch.object(self.m, "reconcile_record") as reconcile:
+                self.assertEqual(self.m.main(["status", "--is-active"]), 0)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), "")
+                lock.assert_not_called()
+                reconcile.assert_not_called()
+
+    def test_is_active_proven_stopped_and_not_found_through_real_status(self):
+        # Reuse authenticated immutable build fixtures, never replace provenance
+        # validation or the observer. Native proof/context acquisition is modeled;
+        # original-process absence is an actual ENOENT in an isolated proc fixture.
+        fixture = SOURCE.parent.parent / "tests/launcher/fixtures/pitouch-build"
+        selection = (fixture / "BUILD-SELECTION.json").read_bytes()
+        receipt = (fixture / "native-build-success.json").read_bytes()
+        selected = self.m.bounded_validate_build(selection, receipt) + (
+            str(self.m.BOUNDED_RELEASE_ROOT / "bin/link-pi-display"),
+            str(self.m.BOUNDED_RELEASE_ROOT),
+            str(self.m.BOUNDED_RELEASE_ROOT / "config/profile.conf"))
+        def evidence(deadline=None):
+            if deadline is not None:
+                self.m.bounded_remaining(deadline)
+            self.assertEqual(selected[:3], self.m.bounded_validate_build(selection, receipt))
+            return selected
+        record = self.record()
+        context = ("12345678-1234-1234-1234-123456789abc", 1000, ("fixture-ns",), ("fixture-mount",), 1)
+        body = {"version": 2, "profile": self.m.BOUNDED_PROFILE, "elf_sha256": selected[0],
+                "boot": context[0], "uid": context[1], "record_binding": self.m.bounded_binding(record),
+                "build_binding": self.m.bounded_build_binding(selected)}
+        proof = self.m.bounded_canonical({"body": body, "checksum": self.m.bounded_digest(body)})
+        for load, state in (("loaded", "inactive"), ("loaded", "failed"), ("not-found", "inactive")):
+            with self.subTest(load=load, state=state), tempfile.TemporaryDirectory() as directory, self.linux_main_context(), self.owned_context(state=self.owned_state(LoadState=load, ActiveState=state, MainPID="0"), pids=[]) as mocks, patch.object(self.m, "PROC_ROOT", Path(directory)), patch.object(self.m, "bounded_build_evidence", side_effect=evidence), patch.object(self.m, "bounded_proof_read", return_value=(proof, ("fixture-custody-metadata",))), patch.object(self.m, "bounded_context", return_value=context), patch.object(self.m, "lifecycle_lock") as lock, patch.object(self.m, "reconcile_record") as reconcile, self.output_capture() as (out, err):
+                self.assertEqual(self.m.main(["status", "--is-active"]), 3)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), "")
+                mocks["save_state"].assert_not_called()
+                self.assertTrue(all(not call.kwargs.get("create", False) for call in mocks["state_path"].call_args_list))
+                lock.assert_not_called()
+                reconcile.assert_not_called()
+
+    def test_is_active_unknown_state_even_with_owned_pids(self):
+        with self.linux_main_context(), self.owned_context(state=self.owned_state(ActiveState="unrecognized")), patch.object(self.m, "mapped_windows", return_value=[]), self.output_capture() as (out, err):
+            self.assertEqual(self.m.main(["status", "--is-active"]), 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("Unrecognized native service state", err.getvalue())
+
+    def test_is_active_preserves_unproven_absence_and_acquisition_errors(self):
+        # Empty cgroups and a missing/stopped/failed unit alone are NOT a valid
+        # absence proof. Execute real observe/require_observation, never mock success.
+        for state in (None, "inactive", "failed"):
+            for load in ("loaded", "not-found"):
+                with self.subTest(state=state, load=load), self.linux_main_context(), self.owned_context(state=self.owned_state(LoadState=load, ActiveState=state, MainPID="0"), pids=[]), self.output_capture() as (out, err):
+                    self.assertEqual(self.m.main(["status", "--is-active"]), 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertTrue(err.getvalue())
+        for boundary in ("unit_state", "read_state", "cgroup_pids", "observation_processes", "process_identity", "mapped_windows"):
+            with self.subTest(boundary=boundary), self.linux_main_context(), self.owned_context(), patch.object(self.m, boundary, side_effect=self.m.LaunchError("acquisition denied")), self.output_capture() as (out, err):
+                self.assertEqual(self.m.main(["status", "--is-active"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("acquisition denied", err.getvalue())
+
+    def test_is_active_ownership_failures_are_not_activity(self):
+        for changes in ({"Environment": ""}, {"InvocationID": "c" * 32}, {"KillMode": "process"}, {"Description": "other"}):
+            with self.subTest(changes=changes), self.linux_main_context(), self.owned_context(state=self.owned_state(**changes)), self.output_capture() as (out, err):
+                self.assertEqual(self.m.main(["status", "--is-active"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertTrue(err.getvalue())
+
+    def test_is_active_invalid_actions_refuse_before_effects(self):
+        for action in ("doctor", "start", "stop", "restart", "logs"):
+            with self.subTest(action=action), self.linux_main_context(), self.output_capture() as (out, err), contextlib.ExitStack() as stack:
+                mocks = [stack.enter_context(patch.object(self.m, name)) for name in ("observe", "status", "unit_state", "state_path", "load_settings", "lifecycle_lock", "logs", "start", "stop")]
+                self.assertEqual(self.m.main([action, "--is-active"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("--is-active", err.getvalue())
+                for mocked in mocks:
+                    mocked.assert_not_called()
+
+    def test_is_active_desktop_start_refuses_before_all_effects(self):
+        placements = (
+            ["start", "--desktop", "--is-active"],
+            ["start", "--is-active", "--desktop"],
+            ["--is-active", "start", "--desktop"],
+            ["--desktop", "start", "--is-active"],
+            ["--desktop", "--is-active", "start"],
+            ["--is-active", "--desktop", "start"],
+        )
+        boundaries = (
+            "present_desktop_error", "observe", "status", "desktop_error_record",
+            "desktop_environment", "stock_presenter", "command", "load_settings",
+            "lifecycle_lock", "state_path", "read_state", "save_state", "start", "stop",
+        )
+        for argv in placements:
+            with self.subTest(argv=argv), self.linux_main_context(), self.output_capture() as (out, err), contextlib.ExitStack() as stack:
+                effects = {name: stack.enter_context(patch.object(self.m, name)) for name in boundaries}
+                self.assertEqual(self.m.main(argv), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), "link-displayctl: --is-active is supported only for status\n")
+                for name, effect in effects.items():
+                    with self.subTest(boundary=name):
+                        effect.assert_not_called()
+
+    def test_valid_desktop_start_failure_keeps_error_presentation(self):
+        for argv in (["start", "--desktop"], ["--desktop", "start"]):
+            with self.subTest(argv=argv), self.linux_main_context(), self.output_capture() as (out, err), contextlib.ExitStack() as stack:
+                settings = stack.enter_context(patch.object(self.m, "load_settings", side_effect=self.m.LaunchError("valid desktop start failure")))
+                observation = {key: None for key in ("observed_liveness", "state", "result", "exit_status", "observation_reasons", "observation_issues")}
+                observe = stack.enter_context(patch.object(self.m, "observe", return_value=observation))
+                record = stack.enter_context(patch.object(self.m, "desktop_error_record"))
+                session = stack.enter_context(patch.object(self.m, "desktop_environment", return_value=("fixture", {})))
+                presenter = stack.enter_context(patch.object(self.m, "stock_presenter", return_value="/usr/bin/zenity"))
+                dialog = stack.enter_context(patch.object(self.m, "command", return_value=subprocess.CompletedProcess([], 0)))
+                lock = stack.enter_context(patch.object(self.m, "lifecycle_lock"))
+                start = stack.enter_context(patch.object(self.m, "start"))
+                # Keep main and present_desktop_error real; model only the failed
+                # settings acquisition and OS-facing record/session/dialog seams.
+                self.assertEqual(self.m.main(argv), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), "link-displayctl: valid desktop start failure\n")
+                settings.assert_called_once()
+                observe.assert_called_once_with("raspi-link-display.service")
+                record.assert_called_once()
+                self.assertEqual(json.loads(record.call_args.args[0])["error"], "valid desktop start failure")
+                session.assert_called_once_with(None)
+                presenter.assert_called_once_with("zenity")
+                dialog.assert_called_once()
+                self.assertEqual(dialog.call_args.args[0][0], "/usr/bin/zenity")
+                self.assertIn("--error", dialog.call_args.args[0])
+                lock.assert_not_called()
+                start.assert_not_called()
 
     def test_verbose_parser_default_and_both_positions(self):
         for action in ("start", "restart"):
@@ -1614,6 +1759,186 @@ class FixtureSafetyTests(unittest.TestCase):
             self.assertEqual(env["DISPLAY"], ":0")
             self.assertEqual(env["XAUTHORITY"], desktop["XAUTHORITY"])
             x.XOpenDisplay.assert_called_once_with(b":0")
+
+
+class TrustedBuildRegistryTests(unittest.TestCase):
+    setUpClass = classmethod(LauncherTests.setUpClass.__func__)
+    record = LauncherTests.record
+    owned_state = LauncherTests.owned_state
+    output_capture = LauncherTests.output_capture
+    FIXTURES = Path(__file__).resolve().parent / "fixtures"
+    FILENAMES = ("BUILD-SELECTION.json", "native-build-success.json")
+    DESKTOP1 = (
+        "b8d48bc0a4609fa0ca77313094ccd3e45d1f661faefecc5edc8c3550490bc048",
+        "a9bacdcb69f13bb53aaf0ccd11559022fb19cdf5a2d5ddda548b088eb23b133a",
+        "35c5f3e228d6c80c7aa09baa23d3bec65cdba99cecdc5d6cd2589b37e17bca32",
+    )
+    DESKTOP2 = (
+        "fe995cbaf8c048f2da8ff9d505410342ecbfd7f80c345f73f1aba7b46ebc674e",
+        "f88aff9354722fc46ccadb3414d1f8eedde957fef7ce7bd6b40d77b60efb7ab7",
+        "6e55ab092f2e3b5b593f0d495f429e55d65be8cf8f90d8abb9cec88cc418651d",
+    )
+
+    def raw_pair(self, identity):
+        if identity == self.DESKTOP1:
+            return tuple((self.FIXTURES / "pitouch-build" / name).read_bytes()
+                         for name in self.FILENAMES)
+        return tuple(gzip.decompress((self.FIXTURES / "pitouch-build-desktop2" /
+                                      (name + ".gz")).read_bytes()) for name in self.FILENAMES)
+
+    def test_authentic_desktop2_pair(self):
+        raw = self.raw_pair(self.DESKTOP2)
+        self.assertEqual(tuple(hashlib.sha256(b).hexdigest() for b in raw), self.DESKTOP2[1:])
+        self.assertEqual(self.m.bounded_validate_build(*raw), self.DESKTOP2)
+
+    def test_authentic_historical_pair_at_existing_fixture_paths(self):
+        raw = self.raw_pair(self.DESKTOP1)
+        self.assertEqual(tuple(hashlib.sha256(b).hexdigest() for b in raw), self.DESKTOP1[1:])
+        self.assertEqual(self.m.bounded_validate_build(*raw), self.DESKTOP1)
+
+    def test_crossmixed_and_one_byte_tampered_raw_pairs_are_unaccepted(self):
+        old_selection, old_receipt = self.raw_pair(self.DESKTOP1)
+        new_selection, new_receipt = self.raw_pair(self.DESKTOP2)
+        for selection, receipt in ((old_selection, new_receipt), (new_selection, old_receipt),
+                                   (new_selection + b" ", new_receipt),
+                                   (new_selection, new_receipt + b" ")):
+            with self.subTest(mix=(len(selection), len(receipt))):
+                with self.assertRaisesRegex(ValueError, "Unaccepted selected-build evidence"):
+                    self.m.bounded_validate_build(selection, receipt)
+
+    def test_retouched_elf_hash_argv_and_input_hashes_are_unaccepted(self):
+        for identity in (self.DESKTOP1, self.DESKTOP2):
+            selection, receipt = self.raw_pair(identity)
+            for field in ("binary", "selection_sha256", "configure_argv", "build_argv", "inputs_before"):
+                with self.subTest(elf=identity[0], field=field):
+                    changed = json.loads(receipt)
+                    replacements = {
+                        "binary": {"sha256": (self.DESKTOP2 if identity == self.DESKTOP1 else self.DESKTOP1)[0]},
+                        "selection_sha256": "0" * 64,
+                        "configure_argv": changed["configure_argv"] + ["-DFAKE=ON"],
+                        "build_argv": changed["build_argv"] + ["-j8"],
+                        "inputs_before": {},
+                    }
+                    changed[field] = replacements[field]
+                    with self.assertRaisesRegex(ValueError, "Unaccepted selected-build evidence"):
+                        self.m.bounded_validate_build(selection, self.m.bounded_canonical(changed))
+
+    def test_registry_and_warm_cache_accept_only_exact_immutable_types(self):
+        class Impersonator(bytes):
+            def __hash__(self):
+                raise AssertionError("Non-exact bytes reached cache hashing")
+
+        validate = self.m.bounded_validate_build
+        old, new = self.raw_pair(self.DESKTOP1), self.raw_pair(self.DESKTOP2)
+        for pair, identity in ((old, self.DESKTOP1), (new, self.DESKTOP2), (old, self.DESKTOP1)):
+            self.assertEqual(validate(*pair), identity)
+        cache = self.m._bounded_validate_build_bytes
+        before = cache.cache_info()
+        self.assertEqual((before.maxsize, before.currsize), (4, 2))
+        for convert in (bytearray, memoryview, Impersonator):
+            for pair in ((convert(new[0]), new[1]), (new[0], convert(new[1]))):
+                with self.subTest(type=convert):
+                    with self.assertRaisesRegex(ValueError, "Unaccepted selected-build evidence"):
+                        validate(*pair)
+        self.assertEqual(cache.cache_info(), before)
+        registry = self.m.BOUNDED_ACCEPTED_BUILDS
+        self.assertEqual(set(registry), {self.DESKTOP1[1:], self.DESKTOP2[1:]})
+        with self.assertRaises(TypeError):
+            registry[self.DESKTOP2[1:]] = registry[self.DESKTOP1[1:]]
+        entry = registry[self.DESKTOP2[1:]]
+        with self.assertRaises(TypeError):
+            entry[0] = self.DESKTOP1[0]
+        for suffix in entry[-2:]:
+            with self.assertRaises(TypeError):
+                suffix[0] = "-j8"
+
+    def selected(self, identity, root):
+        return identity + (str(root / "bin/link-pi-display"), str(root), str(root / "config/profile.conf"))
+
+    def proof(self, selected, record, context):
+        body = {"version": 2, "profile": self.m.BOUNDED_PROFILE,
+                "elf_sha256": selected[0],
+                "boot": context[0], "uid": context[1], "record_binding": self.m.bounded_binding(record),
+                "build_binding": self.m.bounded_build_binding(selected)}
+        return self.m.bounded_canonical({"body": body, "checksum": self.m.bounded_digest(body)})
+
+    def verify_status(self, case):
+        # Real provenance and sidecar FD/metadata/readback, proc ENOENT, state
+        # parsing, observer, ownership policy and status dispatch. Only model
+        # unavailable Pi OS inputs (manager, runtime/cgroup roots, boot context).
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            top = Path(directory)
+            release = top / "releases" / "0.4.0-desktop.2"
+            provenance = release / "provenance"
+            runtime = top / "runtime"
+            state = runtime / "raspi-link-display"
+            proc = top / "proc"
+            cgroup = top / "cgroup"
+            for path in (provenance, state, proc, cgroup):
+                path.mkdir(mode=0o700, parents=True)
+            for name, raw in zip(self.FILENAMES, self.raw_pair(self.DESKTOP2)):
+                (provenance / name).write_bytes(raw)
+                (provenance / name).chmod(0o600)
+            selected = self.selected(self.DESKTOP2, release)
+            context = ("12345678-1234-1234-1234-123456789abc", os.getuid(), ("ns",), ("mount",), 1)
+            record = self.record(phase="stopped")
+            record["spec"].update(binary=selected[3], project=selected[4], config=selected[5])
+            record["identity"]["executable"] = selected[3]
+            unit = record["unit"]
+            statefile = state / (unit + ".json")
+            self.m.save_state(statefile, record)
+            sidecar = state / (unit + ".bounded-proof.json")
+            old_root = release.with_name("0.4.0-desktop.1")
+            if case == "old-location":
+                binding = self.selected(self.DESKTOP2, old_root)  # same ELF and pair; only location differs
+            elif case == "old-pair-new-elf":
+                binding = self.selected(self.DESKTOP1, release)  # same location; spoof the new ELF field
+                binding = (self.DESKTOP2[0],) + binding[1:]
+            else:
+                binding = selected
+            raw = self.proof(binding, record, context)
+            sidecar.write_bytes(raw)
+            sidecar.chmod(0o600)
+            native = self.owned_state(record, ActiveState="inactive", MainPID="0")
+
+            def manager(argv, **kwargs):
+                self.assertEqual(argv[:5], ["systemctl", "--user", "show", "--all", unit])
+                return subprocess.CompletedProcess(argv, 0, "\n".join(f"{k}={v}" for k, v in native.items()), "")
+
+            for name, value in {"PROC_ROOT": proc, "BOUNDED_RELEASE_ROOT": release}.items():
+                stack.enter_context(patch.object(self.m, name, value))
+            stack.enter_context(patch.object(self.m, "command", side_effect=manager))
+            for name, value in {"runtime_root": runtime, "unified_cgroup_mount": cgroup,
+                                "bounded_context": context}.items():
+                stack.enter_context(patch.object(self.m, name, return_value=value))
+            out, err = stack.enter_context(self.output_capture())
+            self.assertEqual(self.m.bounded_build_evidence(), selected)
+            before = statefile.read_bytes()
+            if case == "accepted":
+                self.assertEqual(self.m.bounded_decode(raw)["elf_sha256"], self.DESKTOP2[0])
+                self.assertEqual(self.m.main(["status", "--is-active"]), 3)
+                self.assertEqual(err.getvalue(), "")
+            else:
+                with self.assertRaisesRegex(ValueError, "Invalid bounded proof"):
+                    self.m.bounded_decode(raw)
+                self.assertEqual(self.m.main(["status", "--is-active"]), 1)
+                self.assertIn("No stable captured reviewed-invocation absence proof", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(statefile.read_bytes(), before)
+            self.assertEqual(sidecar.read_bytes(), raw)
+            self.assertEqual({p.name for p in state.iterdir()}, {statefile.name, sidecar.name})
+
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "getuid"), "Linux FD custody required")
+    def test_desktop2_proven_stopped_through_real_status(self):
+        self.verify_status("accepted")
+
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "getuid"), "Linux FD custody required")
+    def test_same_desktop2_proof_bound_to_old_location_does_not_prove_stopped(self):
+        self.verify_status("old-location")
+
+    @unittest.skipUnless(hasattr(os, "O_DIRECTORY") and hasattr(os, "getuid"), "Linux FD custody required")
+    def test_historical_proof_with_impersonated_desktop2_elf_does_not_prove_stopped(self):
+        self.verify_status("old-pair-new-elf")
 
 
 if __name__ == "__main__":

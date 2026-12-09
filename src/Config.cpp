@@ -409,8 +409,7 @@ static void loadConfigFile(Config& config, const std::string& path, int& errorCo
     while (std::getline(file, line))
     {
         ++lineNumber;
-        line.erase(0, line.find_first_not_of(" \t"));
-        line.erase(line.find_last_not_of(" \t") + 1);
+        line = trim(line);
         if (line.empty() || line[0] == '#') continue;
 
         size_t eq = line.find('=');
@@ -596,23 +595,13 @@ static std::string getRequiredCliValue(int& i, int argc, char** argv, const std:
     return val;
 }
 
-// --- Main config parser with correct precedence ---
-Config parseConfig(int argc, char** argv)
+static void initBuiltinPresets(Config& config)
 {
-    Config config;
-    bool globalFontSupplied = false;
-    for (int i = 1; i < argc; ++i) {
-        config.originalCliArgs.push_back(argv[i]);
-    }
-    config.fontPath = findDefaultFontPath();
-
-    // v0.6 Built-in color presets (active when no config file or file omits color_presets=)
     config.colorPresetNames = {"default", "high_contrast"};
     config.colorPresetLabels["default"] = "Default";
     config.colorPresetLabels["high_contrast"] = "High Contrast";
     config.initialColorPreset = "default";
 
-    // Built-in high_contrast provides overrides (default is label-only, uses base colors)
     config.colorPresetOverrides["high_contrast"]["status_inactive_color"] = {220, 220, 220, 255};
     config.colorPresetOverrides["high_contrast"]["status_no_peers_color"] = {220, 220, 220, 255};
     config.colorPresetOverrides["high_contrast"]["status_connected_color"] = {255, 255, 255, 255};
@@ -624,6 +613,82 @@ Config parseConfig(int argc, char** argv)
     config.colorPresetOverrides["high_contrast"]["bottom_band_color"] = {0, 0, 0, 255};
     config.colorPresetOverrides["high_contrast"]["help_overlay_background_color"] = {0, 0, 0, 230};
     config.colorPresetOverrides["high_contrast"]["help_overlay_text_color"] = {255, 255, 255, 255};
+
+}
+
+static void applyLegacyAliases(Config& config)
+{
+    if (config.backgroundColorExplicit && !config.centerBandColorExplicit)
+    {
+        config.centerBandColor = config.backgroundColor;
+    }
+    if (config.bandColorExplicit)
+    {
+        if (!config.topBandColorExplicit)
+            config.topBandColor = config.bandColor;
+        if (!config.bottomBandColorExplicit)
+            config.bottomBandColor = config.bandColor;
+    }
+
+}
+
+static void validateListedPresets(const Config& config, bool reload)
+{
+    for (const auto& id : config.colorPresetNames)
+    {
+        const bool hasDef = config.colorPresetLabels.find(id) != config.colorPresetLabels.end() ||
+                            config.colorPresetOverrides.find(id) != config.colorPresetOverrides.end();
+        if (!hasDef)
+        {
+            const std::string message = "color preset '" + id + "' is listed in color_presets but has no definition";
+            failConfig(reload ? message : "Error: " + message + " (no color_preset." + id + ".* entries) in " + config.configPath);
+        }
+    }
+}
+
+static void applyInitialPreset(Config& config, bool reload)
+{
+    if (config.colorPresetNames.empty())
+    {
+        if (reload) config.activeColorPresetIndex = -1;
+        return;
+    }
+    const std::string startPreset = config.initialColorPreset.empty()
+        ? config.colorPresetNames[0] : config.initialColorPreset;
+    auto it = std::find(config.colorPresetNames.begin(), config.colorPresetNames.end(), startPreset);
+    if (it == config.colorPresetNames.end())
+        failConfig(std::string(reload ? "" : "Error: ") + "color_preset '" + startPreset + "' not listed in color_presets");
+    config.activeColorPresetIndex = static_cast<int>(std::distance(config.colorPresetNames.begin(), it));
+    applyColorPreset(config, startPreset);
+}
+
+// Value acquisition stays caller-specific: startup rejects option-shaped values;
+// replay preserves its historical missing-value and numeric-conversion diagnostics.
+static void applyCliValue(Config& config, const std::string& option,
+                          const std::string& value, bool& globalFontSupplied)
+{
+    if (option == "--width") config.width = parsePositiveIntCli(value, option);
+    else if (option == "--height") config.height = parsePositiveIntCli(value, option);
+    else if (option == "--tempo") config.initialTempo = parsePositiveDoubleCli(value, option);
+    else if (option == "--quantum") config.quantum = parsePositiveDoubleCli(value, option);
+    else if (option == "--font")
+    {
+        config.fontPath = suppliedFontPath(value, option);
+        globalFontSupplied = true;
+    }
+}
+
+// --- Main config parser with correct precedence ---
+Config parseConfig(int argc, char** argv)
+{
+    Config config;
+    bool globalFontSupplied = false;
+    for (int i = 1; i < argc; ++i) {
+        config.originalCliArgs.push_back(argv[i]);
+    }
+    config.fontPath = findDefaultFontPath();
+
+    initBuiltinPresets(config);
 
     std::string configFilePath;
     bool configFileExplicitlyRequested = false;
@@ -668,18 +733,7 @@ Config parseConfig(int argc, char** argv)
         }
     }
 
-    // === Apply legacy alias fallback logic ONLY if the deprecated alias was explicitly present ===
-    if (config.backgroundColorExplicit && !config.centerBandColorExplicit)
-    {
-        config.centerBandColor = config.backgroundColor;
-    }
-    if (config.bandColorExplicit)
-    {
-        if (!config.topBandColorExplicit)
-            config.topBandColor = config.bandColor;
-        if (!config.bottomBandColorExplicit)
-            config.bottomBandColor = config.bandColor;
-    }
+    applyLegacyAliases(config);
 
     // === Pass 2: Apply all CLI overrides (strict) ===
     for (int i = 1; i < argc; ++i)
@@ -703,27 +757,26 @@ Config parseConfig(int argc, char** argv)
         else if (arg == "--width")
         {
             std::string val = getRequiredCliValue(i, argc, argv, "--width");
-            config.width = parsePositiveIntCli(val, "--width");
+            applyCliValue(config, "--width", val, globalFontSupplied);
         }
         else if (arg == "--height")
         {
             std::string val = getRequiredCliValue(i, argc, argv, "--height");
-            config.height = parsePositiveIntCli(val, "--height");
+            applyCliValue(config, "--height", val, globalFontSupplied);
         }
         else if (arg == "--font")
         {
-            config.fontPath = suppliedFontPath(getRequiredCliValue(i, argc, argv, "--font"), "--font");
-            globalFontSupplied = true;
+            applyCliValue(config, "--font", getRequiredCliValue(i, argc, argv, "--font"), globalFontSupplied);
         }
         else if (arg == "--tempo")
         {
             std::string val = getRequiredCliValue(i, argc, argv, "--tempo");
-            config.initialTempo = parsePositiveDoubleCli(val, "--tempo");
+            applyCliValue(config, "--tempo", val, globalFontSupplied);
         }
         else if (arg == "--quantum")
         {
             std::string val = getRequiredCliValue(i, argc, argv, "--quantum");
-            config.quantum = parsePositiveDoubleCli(val, "--quantum");
+            applyCliValue(config, "--quantum", val, globalFontSupplied);
         }
         else if (arg.rfind("--", 0) == 0)
         {
@@ -735,42 +788,12 @@ Config parseConfig(int argc, char** argv)
 
     resolveRoleFontPaths(config, globalFontSupplied);
 
-    // v0.6: Validate every listed preset has at least one definition (.name or color key)
-    for (const auto& id : config.colorPresetNames)
-    {
-        bool hasDef = (config.colorPresetLabels.find(id) != config.colorPresetLabels.end()) ||
-                      (config.colorPresetOverrides.find(id) != config.colorPresetOverrides.end());
-        if (!hasDef)
-        {
-            failConfig("Error: color preset '" + id + "' is listed in color_presets but has no definition (no color_preset." + id + ".* entries) in " + config.configPath);
-        }
-    }
+    validateListedPresets(config, false);
 
     // Capture base colors AFTER all defaults/file/CLI/alias/validation, BEFORE initial preset apply
     captureBaseColors(config);
 
-    // v0.6: Apply initial color preset if defined
-    if (!config.colorPresetNames.empty())
-    {
-        std::string startPreset = config.initialColorPreset;
-        if (startPreset.empty())
-        {
-            startPreset = config.colorPresetNames[0];
-        }
-
-        // Validate that the initial preset exists in the list
-        auto it = std::find(config.colorPresetNames.begin(), config.colorPresetNames.end(), startPreset);
-        if (it == config.colorPresetNames.end())
-        {
-            failConfig("Error: color_preset '" + startPreset + "' not listed in color_presets");
-        }
-
-        config.activeColorPresetIndex = static_cast<int>(std::distance(config.colorPresetNames.begin(), it));
-        // active name derived from activeColorPresetIndex via getActiveColorPresetName
-
-        // Apply overrides on top of base colors
-        applyColorPreset(config, startPreset);
-    }
+    applyInitialPreset(config, false);
 
     return config;
 }
@@ -854,23 +877,7 @@ bool tryReloadConfig(Config& config) {
         fresh.fontPath = findDefaultFontPath();
         fresh.originalCliArgs = previous.originalCliArgs;
 
-        // Built-in color presets (same as startup)
-        fresh.colorPresetNames = {"default", "high_contrast"};
-        fresh.colorPresetLabels["default"] = "Default";
-        fresh.colorPresetLabels["high_contrast"] = "High Contrast";
-        fresh.initialColorPreset = "default";
-
-        fresh.colorPresetOverrides["high_contrast"]["status_inactive_color"] = {220, 220, 220, 255};
-        fresh.colorPresetOverrides["high_contrast"]["status_no_peers_color"] = {220, 220, 220, 255};
-        fresh.colorPresetOverrides["high_contrast"]["status_connected_color"] = {255, 255, 255, 255};
-        fresh.colorPresetOverrides["high_contrast"]["tempo_color"] = {255, 255, 255, 255};
-        fresh.colorPresetOverrides["high_contrast"]["phase_bar_color"] = {255, 255, 255, 255};
-        fresh.colorPresetOverrides["high_contrast"]["phase_marker_color"] = {0, 0, 0, 255};
-        fresh.colorPresetOverrides["high_contrast"]["top_band_color"] = {0, 0, 0, 255};
-        fresh.colorPresetOverrides["high_contrast"]["center_band_color"] = {0, 0, 0, 255};
-        fresh.colorPresetOverrides["high_contrast"]["bottom_band_color"] = {0, 0, 0, 255};
-        fresh.colorPresetOverrides["high_contrast"]["help_overlay_background_color"] = {0, 0, 0, 230};
-        fresh.colorPresetOverrides["high_contrast"]["help_overlay_text_color"] = {255, 255, 255, 255};
+        initBuiltinPresets(fresh);
 
         const std::string path = previous.startupConfigPath;
         if (!path.empty()) {
@@ -901,24 +908,23 @@ bool tryReloadConfig(Config& config) {
             } else if (arg == "--width") {
                 if (i + 1 >= previous.originalCliArgs.size())
                     failConfig("Error: --width requires a value");
-                fresh.width = parsePositiveIntCli(previous.originalCliArgs[++i], "--width");
+                applyCliValue(fresh, "--width", previous.originalCliArgs[++i], globalFontSupplied);
             } else if (arg == "--height") {
                 if (i + 1 >= previous.originalCliArgs.size())
                     failConfig("Error: --height requires a value");
-                fresh.height = parsePositiveIntCli(previous.originalCliArgs[++i], "--height");
+                applyCliValue(fresh, "--height", previous.originalCliArgs[++i], globalFontSupplied);
             } else if (arg == "--font") {
                 if (i + 1 >= previous.originalCliArgs.size())
                     failConfig("Error: --font requires a value");
-                fresh.fontPath = suppliedFontPath(previous.originalCliArgs[++i], "--font");
-                globalFontSupplied = true;
+                applyCliValue(fresh, "--font", previous.originalCliArgs[++i], globalFontSupplied);
             } else if (arg == "--tempo") {
                 if (i + 1 >= previous.originalCliArgs.size())
                     failConfig("Error: --tempo requires a value");
-                fresh.initialTempo = parsePositiveDoubleCli(previous.originalCliArgs[++i], "--tempo");
+                applyCliValue(fresh, "--tempo", previous.originalCliArgs[++i], globalFontSupplied);
             } else if (arg == "--quantum") {
                 if (i + 1 >= previous.originalCliArgs.size())
                     failConfig("Error: --quantum requires a value");
-                fresh.quantum = parsePositiveDoubleCli(previous.originalCliArgs[++i], "--quantum");
+                applyCliValue(fresh, "--quantum", previous.originalCliArgs[++i], globalFontSupplied);
             } else if (arg == "--config") {
                 if (i + 1 < previous.originalCliArgs.size())
                     ++i;
@@ -927,23 +933,9 @@ bool tryReloadConfig(Config& config) {
 
         resolveRoleFontPaths(fresh, globalFontSupplied);
 
-        // Alias fallback (same as startup)
-        if (fresh.backgroundColorExplicit && !fresh.centerBandColorExplicit) {
-            fresh.centerBandColor = fresh.backgroundColor;
-        }
-        if (fresh.bandColorExplicit) {
-            if (!fresh.topBandColorExplicit) fresh.topBandColor = fresh.bandColor;
-            if (!fresh.bottomBandColorExplicit) fresh.bottomBandColor = fresh.bandColor;
-        }
+        applyLegacyAliases(fresh);
 
-        // Validate listed presets have definitions
-        for (const auto& id : fresh.colorPresetNames) {
-            bool hasDef = (fresh.colorPresetLabels.find(id) != fresh.colorPresetLabels.end()) ||
-                          (fresh.colorPresetOverrides.find(id) != fresh.colorPresetOverrides.end());
-            if (!hasDef) {
-                failConfig("color preset '" + id + "' is listed in color_presets but has no definition");
-            }
-        }
+        validateListedPresets(fresh, true);
 
         // Launch-time window settings: keep live values; report deferred candidate differences.
         const int candidateWidth = fresh.width;
@@ -974,19 +966,7 @@ bool tryReloadConfig(Config& config) {
 
         captureBaseColors(fresh);
 
-        if (!fresh.colorPresetNames.empty()) {
-            std::string startPreset = fresh.initialColorPreset.empty()
-                ? fresh.colorPresetNames[0]
-                : fresh.initialColorPreset;
-            auto it = std::find(fresh.colorPresetNames.begin(), fresh.colorPresetNames.end(), startPreset);
-            if (it == fresh.colorPresetNames.end()) {
-                failConfig("color_preset '" + startPreset + "' not listed in color_presets");
-            }
-            fresh.activeColorPresetIndex = static_cast<int>(std::distance(fresh.colorPresetNames.begin(), it));
-            applyColorPreset(fresh, startPreset);
-        } else {
-            fresh.activeColorPresetIndex = -1;
-        }
+        applyInitialPreset(fresh, true);
 
         // Preserve identity fields needed for future reloads
         fresh.originalCliArgs = previous.originalCliArgs;
