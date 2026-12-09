@@ -108,7 +108,6 @@ struct Config
 Config parseConfig(int argc, char** argv);
 std::string findDefaultFontPath();
 void printUsage(const char* argv0);
-RgbaColor parseRgbaColor(const std::string& value, const RgbaColor& fallback);
 
 // v0.5 inspection helpers
 void printEffectiveConfig(const Config& config);

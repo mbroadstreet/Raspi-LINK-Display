@@ -1,0 +1,108 @@
+{
+  "accepted_ELF_rebuilt": true,
+  "as_built_source_archive_sha256": "381170bba5d124bc67b13dda1cdf6018880910f11362a97ae46e7eaa318b0583",
+  "files": {
+    "bin/link-displayctl": {
+      "gid": 1000,
+      "mode": 448,
+      "sha256": "ff841941d0be0149b0d477c39dbeb3a134770d4e6cac1669ff281187180dbe5a",
+      "size": 89756,
+      "uid": 1000
+    },
+    "bin/link-pi-display": {
+      "gid": 1000,
+      "mode": 448,
+      "sha256": "fe995cbaf8c048f2da8ff9d505410342ecbfd7f80c345f73f1aba7b46ebc674e",
+      "size": 624668,
+      "uid": 1000
+    },
+    "config/profile.conf": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "d0c0dc41a658561ea049c3e8d3b0a0fd801ab92f79c2d62f4ee2c84719cae28a",
+      "size": 1427,
+      "uid": 1000
+    },
+    "provenance/BUILD-SELECTION.json": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "f88aff9354722fc46ccadb3414d1f8eedde957fef7ce7bd6b40d77b60efb7ab7",
+      "size": 343113,
+      "uid": 1000
+    },
+    "provenance/native-build-success.json": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "6e55ab092f2e3b5b593f0d495f429e55d65be8cf8f90d8abb9cec88cc418651d",
+      "size": 858142,
+      "uid": 1000
+    },
+    "share/applications/raspi-link-display.desktop.in": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "3198e68fc496ddf2dab7a68d513ccde332ada71fa04d43b5b383d41154c4585d",
+      "size": 236,
+      "uid": 1000
+    },
+    "share/icons/raspi-link-display.svg": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "0553274b802d4e7955fe8bf66152910ad21e75308d75eb8017bfe2fdf920da7d",
+      "size": 364,
+      "uid": 1000
+    },
+    "share/licenses/ableton-link-GPL-v2.md": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "62f171d4d8b6726df61f18a6bbc0a70f79c4bc2134d837d35c81fc6289a2d84d",
+      "size": 17941,
+      "uid": 1000
+    },
+    "share/licenses/ableton-link-LICENSE.md": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "34ea9a1681e5e9a5a57bf4ee2ebd2f165fe541974325ea918aafd47b338d32b9",
+      "size": 801,
+      "uid": 1000
+    },
+    "share/licenses/asio-BOOST-1.0.txt": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+      "size": 1338,
+      "uid": 1000
+    },
+    "share/licenses/raspi-link-display-MIT.txt": {
+      "gid": 1000,
+      "mode": 384,
+      "sha256": "9cb04a0ad0892acfcb2e19c74db0f3e717e4f58391349177f845ff0ea5ffd1c2",
+      "size": 1083,
+      "uid": 1000
+    },
+    "tools/link-display-user-install": {
+      "gid": 1000,
+      "mode": 448,
+      "sha256": "afbd19f6a6853d589eb899b79a0f1ccce3683f0bbb48dca8aca67af456d4e940",
+      "size": 16312,
+      "uid": 1000
+    }
+  },
+  "manifest_self_hash": "Excluded; release.json SHA-256 is recorded externally. No manifest value overrides embedded trusted build pins.",
+  "native_build": {
+    "binary": {
+      "sha256": "fe995cbaf8c048f2da8ff9d505410342ecbfd7f80c345f73f1aba7b46ebc674e",
+      "size": 624668
+    },
+    "inputs": 1807,
+    "peak_sampled_c": 59.6,
+    "receipt_sha256": "6e55ab092f2e3b5b593f0d495f429e55d65be8cf8f90d8abb9cec88cc418651d",
+    "root": "/tmp/raspi-link-desktop2-build-20261208-01",
+    "selection_sha256": "f88aff9354722fc46ccadb3414d1f8eedde957fef7ce7bd6b40d77b60efb7ab7"
+  },
+  "release": "0.4.0-desktop.2",
+  "runtime_helper_delta_sha256": "856c17de9c5214233fdb16bbcf2815fc8665495d8b3e6d690c5c21b4a3c0f167",
+  "runtime_helper_sha256": "ff841941d0be0149b0d477c39dbeb3a134770d4e6cac1669ff281187180dbe5a",
+  "runtime_root": "/home/pi/.local/opt/raspi-link-display/releases/0.4.0-desktop.2",
+  "schema": 1,
+  "source_base_commit": "4b862029e7eadc6a92918d2b0c6c92605fb032f4"
+}

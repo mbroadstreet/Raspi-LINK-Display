@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import MappingProxyType
 
 DESCRIPTION = "Raspi Link Display (link-displayctl)"
 ENV_KEYS = {"DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS"}
@@ -596,6 +597,25 @@ BOUNDED_RELEASE_ROOT = Path(__file__).resolve().parent.parent
 BOUNDED_PROFILE = 'native-proof-binding01-bullseye-x11'
 BOUNDED_MAX = 16384
 
+# Raw selection/receipt SHA-256 pair -> (ELF, as-built root, candidate,
+# build relative dir, dependency relative dir, configure suffix, build suffix).
+BOUNDED_ACCEPTED_BUILDS = MappingProxyType({
+    # 0.4.0-desktop.1 (historical as-built provenance).
+    (BOUNDED_SELECTION_SHA, BOUNDED_RECEIPT_SHA): (
+        BOUNDED_ELF, BOUNDED_AS_BUILT_ROOT, 'frozen-private-D9-session03',
+        'candidate-build-session03', 'candidate-dependencies-session03',
+        ('-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'),
+        ('--target', 'link-pi-display', '--parallel', '1', '--verbose'),
+    ),
+    # 0.4.0-desktop.2 (clean PiTouch native build, R1-resolved source).
+    ('f88aff9354722fc46ccadb3414d1f8eedde957fef7ce7bd6b40d77b60efb7ab7',
+     '6e55ab092f2e3b5b593f0d495f429e55d65be8cf8f90d8abb9cec88cc418651d'): (
+        'fe995cbaf8c048f2da8ff9d505410342ecbfd7f80c345f73f1aba7b46ebc674e',
+        '/tmp/raspi-link-desktop2-build-20261208-01', 'desktop2-native-r1-20261208-01',
+        'build', 'dependencies', ('-DCMAKE_BUILD_TYPE=Release',), ('-j1',),
+    ),
+})
+
 
 def bounded_remaining(deadline):
     budget = deadline - time.monotonic()
@@ -623,35 +643,42 @@ def bounded_binding(record):
     return bounded_digest({k:v for k,v in record.items() if k != 'phase'})
 
 
-@functools.lru_cache(maxsize=1)
 def bounded_validate_build(selection_raw, receipt_raw):
     """Authenticate exact accepted provenance before consuming any declared digest.
 
     Cache only immutable byte arguments, never a path, metadata-only result or
     caller-supplied runtime hash. Both files are reacquired on every use below.
     """
-    if (type(selection_raw) is not bytes or type(receipt_raw) is not bytes
-            or hashlib.sha256(selection_raw).hexdigest() != BOUNDED_SELECTION_SHA
-            or hashlib.sha256(receipt_raw).hexdigest() != BOUNDED_RECEIPT_SHA):
+    # Reject mutable or bytes-like arguments before the cache can hash or compare them.
+    if type(selection_raw) is not bytes or type(receipt_raw) is not bytes:
         raise ValueError('Unaccepted selected-build evidence')
+    return _bounded_validate_build_bytes(selection_raw, receipt_raw)
+
+
+@functools.lru_cache(maxsize=4)
+def _bounded_validate_build_bytes(selection_raw, receipt_raw):
+    key = (hashlib.sha256(selection_raw).hexdigest(), hashlib.sha256(receipt_raw).hexdigest())
+    entry = BOUNDED_ACCEPTED_BUILDS.get(key)
+    if entry is None:
+        raise ValueError('Unaccepted selected-build evidence')
+    elf, root, candidate, build_relative, dep_relative, configure_suffix, build_suffix = entry
     m = json.loads(selection_raw); r = json.loads(receipt_raw)
-    root = BOUNDED_AS_BUILT_ROOT
     expected = {n:v['sha256'] for n,v in m['product_files'].items()}
-    expected.update({m['dependency_relative']+'/'+n:v['sha256'] for n,v in m['dependencies'].items()})
-    if (m['root'] != root or m['candidate'] != 'frozen-private-D9-session03'
-            or m['build_relative'] != 'candidate-build-session03'
-            or m['dependency_relative'] != 'candidate-dependencies-session03'
+    expected.update({dep_relative+'/'+n:v['sha256'] for n,v in m['dependencies'].items()})
+    if (m['root'] != root or m['candidate'] != candidate
+            or m['build_relative'] != build_relative or m['dependency_relative'] != dep_relative
+            or m['configure_suffix'] != list(configure_suffix) or m['build_suffix'] != list(build_suffix)
             or r['completed'] is not True or r['root'] != root
-            or r['candidate'] != m['candidate'] or r['selection_sha256'] != BOUNDED_SELECTION_SHA
-            or r['source'] != root+'/source' or r['build'] != root+'/'+m['build_relative']
-            or r['dependency'] != root+'/'+m['dependency_relative']+'/link'
-            or r['binary']['sha256'] != BOUNDED_ELF
+            or r['candidate'] != candidate or r['selection_sha256'] != key[0]
+            or r['source'] != root+'/source' or r['build'] != root+'/'+build_relative
+            or r['dependency'] != root+'/'+dep_relative+'/link'
+            or r['binary']['sha256'] != elf
             or r['inputs_before'] != expected or r['inputs_after'] != expected
             or r['expected_inputs'] != expected
-            or r['configure_argv'] != ['/usr/bin/cmake','-S',r['source'],'-B',r['build'],'-DLINK_ROOT='+r['dependency']]+m['configure_suffix']
-            or r['build_argv'] != ['/usr/bin/cmake','--build',r['build']]+m['build_suffix']):
+            or r['configure_argv'] != ['/usr/bin/cmake','-S',r['source'],'-B',r['build'],'-DLINK_ROOT='+r['dependency']]+list(configure_suffix)
+            or r['build_argv'] != ['/usr/bin/cmake','--build',r['build']]+list(build_suffix)):
         raise ValueError('Invalid selected native build association')
-    return (r['binary']['sha256'], BOUNDED_SELECTION_SHA, BOUNDED_RECEIPT_SHA)
+    return (elf,) + key
 
 
 def bounded_build_evidence(deadline=None):
@@ -1355,6 +1382,14 @@ def status(unit, *, emit=True):
     return result
 
 
+def active_status_exit_code(result):
+    """Classify an already validated status result; never bypass observation."""
+    state = result["state"]
+    if state not in (None, "active", "activating", "deactivating", "inactive", "failed"):
+        raise LaunchError("Unrecognized native service state: " + repr(state))
+    return 0 if state in ("active", "activating", "deactivating") or result["owned_pids"] else 3
+
+
 def require_matching_session(args, record):
     if args.session is not None and args.session != record["session"]:
         raise LaunchError("Existing instance belongs to session {}; requested session {} differs. Current instance unchanged.".format(record["session"], args.session))
@@ -1603,6 +1638,7 @@ def parser():
     p.add_argument("--windowed", action="store_true", default=None)
     p.add_argument("--verbose", action="store_true", help="Show success explanations and status JSON for start/restart; successful start/restart are silent by default")
     p.add_argument("--desktop", action="store_true", help="Present bounded desktop errors (start only)")
+    p.add_argument("--is-active", action="store_true", help="Return activity exit code without stdout (status only)")
     p.add_argument("--force", action="store_true")
     p.add_argument("--lines", type=int, default=100)
     p.add_argument("--follow", action="store_true")
@@ -1612,6 +1648,8 @@ def parser():
 
 def validate_options(args):
     validate_unit(args.unit)
+    if args.is_active and args.action != "status":
+        raise LaunchError("--is-active is supported only for status")
     if args.desktop and args.action != "start":
         raise LaunchError("--desktop is supported only for start")
     if args.verbose and args.action not in ("start", "restart"):
@@ -1641,6 +1679,8 @@ def main(argv=None):
         if args.action in ("status", "stop"):
             # Diagnostics never acquire/create the lifecycle lock or state directory.
             if args.action == "status":
+                if args.is_active:
+                    return active_status_exit_code(status(args.unit, emit=False))
                 status(args.unit)
             else:
                 with lifecycle_lock(args.unit):
@@ -1679,7 +1719,7 @@ def main(argv=None):
         return 0
     except (LaunchError, OSError, ValueError) as exc:
         print("link-displayctl: " + str(exc), file=sys.stderr)
-        if args.desktop and args.action == "start" and sys.platform.startswith("linux") and os.getuid() != 0:
+        if args.desktop and not args.is_active and args.action == "start" and sys.platform.startswith("linux") and os.getuid() != 0:
             try:
                 present_desktop_error(args, str(exc))
             except (LaunchError, OSError, ValueError) as presentation_error:

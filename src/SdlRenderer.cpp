@@ -130,6 +130,7 @@ SdlRenderer::~SdlRenderer()
     // Restore cursor on exit if it was hidden
     SDL_ShowCursor(SDL_ENABLE);
 
+    invalidateTextCache();
     if (helpFont_) TTF_CloseFont(helpFont_);
     if (bottomFont_) TTF_CloseFont(bottomFont_);
     if (tempoFont_) TTF_CloseFont(tempoFont_);
@@ -156,6 +157,8 @@ bool SdlRenderer::tryReplaceFontsFromConfig(const Config& cfg)
         tempoFont_ = fonts.tempo.release();
         bottomFont_ = fonts.bottom.release();
         helpFont_ = fonts.help.release();
+        ++fontGeneration_;
+        invalidateTextCache();  // Before any old-font close (including reentrant draw probes).
 
         if (oldHelp) TTF_CloseFont(oldHelp);
         if (oldBottom) TTF_CloseFont(oldBottom);
@@ -286,86 +289,66 @@ bool SdlRenderer::pollQuit()
     return false;
 }
 
-void SdlRenderer::renderCenteredText(const std::string& text, TTF_Font* font, SDL_Rect area, SDL_Color color)
+void SdlRenderer::invalidateTextCache() noexcept
 {
-    SDL_Surface* surface = TTF_RenderUTF8_Blended(font, text.c_str(), color);
-    if (!surface)
+    for (auto& entry : textCache_)
     {
-        std::cerr << "TTF_RenderUTF8_Blended failed: " << TTF_GetError() << "\n";
-        return;
+        if (entry.texture) SDL_DestroyTexture(entry.texture);
+        entry.texture = nullptr;
+        entry.font = nullptr;
+        entry.text.clear();
     }
-
-    SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer_, surface);
-    if (!texture)
-    {
-        std::cerr << "SDL_CreateTextureFromSurface failed: " << SDL_GetError() << "\n";
-        SDL_FreeSurface(surface);
-        return;
-    }
-
-    SDL_Rect dst {0, 0, surface->w, surface->h};
-
-    if (dst.w > area.w)
-    {
-        const double scale = static_cast<double>(area.w) / static_cast<double>(dst.w);
-        dst.w = area.w;
-        dst.h = static_cast<int>(dst.h * scale);
-    }
-
-    if (dst.h > area.h)
-    {
-        const double scale = static_cast<double>(area.h) / static_cast<double>(dst.h);
-        dst.h = area.h;
-        dst.w = static_cast<int>(dst.w * scale);
-    }
-
-    dst.x = area.x + (area.w - dst.w) / 2;
-    dst.y = area.y + (area.h - dst.h) / 2;
-
-    SDL_RenderCopy(renderer_, texture, nullptr, &dst);
-
-    SDL_DestroyTexture(texture);
-    SDL_FreeSurface(surface);
 }
 
-void SdlRenderer::renderLeftAlignedText(const std::string& text, TTF_Font* font, SDL_Rect area, SDL_Color color)
+void SdlRenderer::renderText(const std::string& text, TTF_Font* font, SDL_Rect area,
+                             SDL_Color color, std::size_t slot, bool leftAligned)
 {
-    SDL_Surface* surface = TTF_RenderUTF8_Blended(font, text.c_str(), color);
-    if (!surface)
+    auto& entry = textCache_.at(slot);
+    if (!entry.texture || entry.text != text || entry.font != font ||
+        entry.generation != fontGeneration_ || entry.color.r != color.r ||
+        entry.color.g != color.g || entry.color.b != color.b || entry.color.a != color.a)
     {
-        std::cerr << "TTF_RenderUTF8_Blended failed: " << TTF_GetError() << "\n";
-        return;
+        // Allocate the key first so an allocation exception cannot leak a native texture.
+        std::string nextText(text);
+        std::unique_ptr<SDL_Surface, decltype(&SDL_FreeSurface)> surface(
+            TTF_RenderUTF8_Blended(font, text.c_str(), color), &SDL_FreeSurface);
+        if (!surface)
+        {
+            std::cerr << "TTF_RenderUTF8_Blended failed: " << TTF_GetError() << "\n";
+            return;
+        }
+        SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer_, surface.get());
+        if (!texture)
+        {
+            std::cerr << "SDL_CreateTextureFromSurface failed: " << SDL_GetError() << "\n";
+            return;  // Keep the previous entry owned; never draw it for this new key.
+        }
+        if (entry.texture) SDL_DestroyTexture(entry.texture);
+        entry.texture = texture;
+        entry.font = font;
+        entry.text.swap(nextText);
+        entry.color = color;
+        entry.generation = fontGeneration_;
+        entry.width = surface->w;
+        entry.height = surface->h;
     }
 
-    SDL_Texture* texture = SDL_CreateTextureFromSurface(renderer_, surface);
-    if (!texture)
-    {
-        std::cerr << "SDL_CreateTextureFromSurface failed: " << SDL_GetError() << "\n";
-        SDL_FreeSurface(surface);
-        return;
-    }
-
-    SDL_Rect dst {area.x, 0, surface->w, surface->h};
-
+    SDL_Rect dst {area.x, 0, entry.width, entry.height};
     if (dst.w > area.w)
     {
         const double scale = static_cast<double>(area.w) / static_cast<double>(dst.w);
         dst.w = area.w;
         dst.h = static_cast<int>(dst.h * scale);
     }
-
     if (dst.h > area.h)
     {
         const double scale = static_cast<double>(area.h) / static_cast<double>(dst.h);
         dst.h = area.h;
         dst.w = static_cast<int>(dst.w * scale);
     }
-
+    if (!leftAligned) dst.x = area.x + (area.w - dst.w) / 2;
     dst.y = area.y + (area.h - dst.h) / 2;
-    SDL_RenderCopy(renderer_, texture, nullptr, &dst);
-
-    SDL_DestroyTexture(texture);
-    SDL_FreeSurface(surface);
+    SDL_RenderCopy(renderer_, entry.texture, nullptr, &dst);
 }
 
 void SdlRenderer::render(const LinkDisplayState& state)
@@ -401,15 +384,15 @@ void SdlRenderer::render(const LinkDisplayState& state)
     SDL_Color statusColor;
     std::string statusText = DisplayText::formatStatusLine(state);
 
-    if (statusText == "LINK Inactive")
+    if (!state.linkEnabled)
         statusColor = toSDL(config_.statusInactiveColor);
-    else if (statusText == "LINK Active · No Peers")
+    else if (state.remotePeers == 0)
         statusColor = toSDL(config_.statusNoPeersColor);
     else
         statusColor = toSDL(config_.statusConnectedColor);
 
-    renderCenteredText(statusText, statusFont_, topBand, statusColor);
-    renderCenteredText(DisplayText::formatTempoLine(state), tempoFont_, centerBand, toSDL(config_.tempoColor));
+    renderText(statusText, statusFont_, topBand, statusColor, 0);
+    renderText(DisplayText::formatTempoLine(state), tempoFont_, centerBand, toSDL(config_.tempoColor), 1);
     renderBottomPhaseBar(state, bottomBand, toSDL(config_.phaseBarColor), toSDL(config_.phaseMarkerColor));
 
     if (helpOverlayVisible_)
@@ -507,16 +490,16 @@ void SdlRenderer::renderHelpOverlay()
     const int actionX = x + padding + keyColumnWidth + columnGap;
     const int actionWidth = x + w - padding - actionX;
 
-    renderLeftAlignedText("F1 Help", helpFont_, {x + padding, y + 5, textWidth, 22}, textColor);
+    renderText("F1 Help", helpFont_, {x + padding, y + 5, textWidth, 22}, textColor, 2, true);
 
     const char* keys[] = {"Q / Esc", "F", "P", "R"};
     const char* actions[] = {"Quit", "Toggle Fullscreen", "Color preset", "Reload config"};
     for (int row = 0; row < 4; ++row)
     {
         const int rowY = y + 28 + (row * 20);
-        renderLeftAlignedText(keys[row], helpFont_,
-                              {x + padding, rowY, keyColumnWidth, 20}, textColor);
-        renderLeftAlignedText(actions[row], helpFont_,
-                              {actionX, rowY, actionWidth, 20}, textColor);
+        renderText(keys[row], helpFont_,
+                   {x + padding, rowY, keyColumnWidth, 20}, textColor, 3 + row * 2, true);
+        renderText(actions[row], helpFont_,
+                   {actionX, rowY, actionWidth, 20}, textColor, 4 + row * 2, true);
     }
 }
