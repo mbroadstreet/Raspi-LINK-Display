@@ -839,7 +839,17 @@ class NativeBoundedPrimitiveTests(unittest.TestCase):
                 # FD/filesystem seam ONLY, supply a labelled ordinary proc mount
                 # table. Actual fstatfs/self/UID/ns/boot/process reads still run.
                 rows = raw.splitlines()
-                raw = b'\n'.join(row for row in rows if not row.split(b' - ',1)[0].split()[4].startswith(b'/proc/'))+b'\n'
+                # The native primitive fixture already supplies an ordinary
+                # proc view on WSL. Docker's unrelated host resource mount can
+                # contain an unescaped space in 9p super-options; omit only
+                # that non-proc mount from the synthetic view as well.
+                def relevant_row(row):
+                    left, right = row.split(b' - ', 1)
+                    point = left.split()[4]
+                    return not (point.startswith(b'/proc/') or
+                                (point == b'/Docker/host' and right.startswith(b'9p ')
+                                 and b'aname=drvfs;path=' in right))
+                raw = b'\n'.join(row for row in rows if relevant_row(row))+b'\n'
             return raw
         view = patch.object(self.m, 'bounded_read_at', side_effect=primitive_view)
         view.start(); self.addCleanup(view.stop)

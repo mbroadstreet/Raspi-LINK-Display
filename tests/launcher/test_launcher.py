@@ -1063,6 +1063,10 @@ class LauncherTests(unittest.TestCase):
 
         cases = {
             'absent': 3, 'empty': 3, 'three-exclusions': 3,
+            'parent-churn-absent': 3, 'parent-churn-empty': 3,
+            'parent-inode-drift': 1, 'parent-owner-drift': 1,
+            'parent-mode-drift': 1, 'parent-link-drift': 1, 'child-stamp-drift': 1,
+            'child-inode-drift': 1,
             'parent-link': 1, 'parent-owner': 1, 'parent-mode': 1, 'state-link': 1,
             'state-drift': 1, 'manager-drift': 1, 'record-drift': 1,
             'orphan': 1, 'prior-record': 1, 'loaded-failed': 1, 'stray-link': 1,
@@ -1084,7 +1088,8 @@ class LauncherTests(unittest.TestCase):
                 state = runtime / 'raspi-link-display'
                 unit = self.record()['unit']
                 record = state / (unit + '.json')
-                if case in ('empty', 'orphan', 'prior-record'):
+                if case in ('empty', 'orphan', 'prior-record', 'parent-churn-empty',
+                            'child-stamp-drift', 'child-inode-drift'):
                     state.mkdir(mode=0o700)
                 if case == 'orphan':
                     (state / (unit + '.bounded-proof.json')).write_bytes(b'orphan')
@@ -1147,7 +1152,8 @@ class LauncherTests(unittest.TestCase):
                     return original_stat(p, *args, **kw)
 
                 def lstat(p):
-                    if p == runtime and case == 'parent-owner':
+                    if p == runtime and (case == 'parent-owner' or
+                                         (case == 'parent-owner-drift' and len(queries) >= 3)):
                         return artifact(0o040700, os.geteuid() + 1, 0, 3)
                     return original_lstat(p)
 
@@ -1161,6 +1167,31 @@ class LauncherTests(unittest.TestCase):
                 def manager(args, **kw):
                     self.assertEqual(args[:5], ['systemctl', '--user', 'show', '--all', unit])
                     queries.append(args)
+                    if len(queries) == 3:
+                        if case.startswith('parent-churn-'):
+                            import socket
+                            stamp = runtime.stat()
+                            marker = runtime / 'unrelated'
+                            marker.touch(); marker.unlink()
+                            with socket.socket(getattr(socket, 'AF_UNIX')) as sock:
+                                sock.bind(str(marker))
+                            marker.unlink()
+                            os.utime(runtime, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+                            self.assertNotEqual(runtime.stat().st_mtime_ns, stamp.st_mtime_ns)
+                        elif case in ('parent-inode-drift', 'parent-link-drift'):
+                            runtime.rename(root / 'prior')
+                            if case == 'parent-link-drift':
+                                runtime.symlink_to(root / 'prior')
+                            else:
+                                runtime.mkdir(mode=0o700)
+                        elif case == 'parent-mode-drift':
+                            runtime.chmod(0o755)
+                        elif case == 'child-stamp-drift':
+                            stamp = state.stat()
+                            os.utime(state, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1000000))
+                        elif case == 'child-inode-drift':
+                            state.rename(runtime / 'prior-state')
+                            state.mkdir(mode=0o700)
                     if len(queries) == 3 and case in ('state-drift', 'record-drift'):
                         state.mkdir(mode=0o700)
                         if case == 'record-drift':
@@ -1188,7 +1219,7 @@ class LauncherTests(unittest.TestCase):
                     if expected == 3:
                         self.assertEqual(err.getvalue(), '')
                         self.assertEqual(len(queries), 4)
-                        self.assertEqual(state.exists(), case == 'empty')
+                        self.assertEqual(state.exists(), case in ('empty', 'parent-churn-empty'))
 
     def test_is_active_preserves_unproven_absence_and_acquisition_errors(self):
         # Empty cgroups and a missing/stopped/failed unit alone are NOT a valid

@@ -1160,8 +1160,12 @@ def cold_state_snapshot(unit):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     parent = runtime_root()
 
+    def parent_identity(s):
+        # Desktop peers create unrelated entries in the shared runtime root.
+        return (s.st_dev, s.st_ino, s.st_uid, s.st_mode)
+
     def stamp(s):
-        return (s.st_dev, s.st_ino, s.st_uid, s.st_mode, s.st_ctime_ns, s.st_mtime_ns)
+        return parent_identity(s) + (s.st_ctime_ns, s.st_mtime_ns)
 
     def trusted(s, mask):
         return stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid() and not s.st_mode & mask
@@ -1171,7 +1175,7 @@ def cold_state_snapshot(unit):
         return None
     fd = os.open(parent, flags)
     try:
-        if stamp(os.fstat(fd)) != stamp(before):
+        if parent_identity(os.fstat(fd)) != parent_identity(before):
             return None
         try:
             entry = os.stat('raspi-link-display', dir_fd=fd, follow_symlinks=False)
@@ -1192,12 +1196,19 @@ def cold_state_snapshot(unit):
                     return None
             finally:
                 os.close(child)
-        if stamp(os.fstat(fd)) != stamp(before) or stamp(parent.lstat()) != stamp(before):
+        if entry is None:
+            try:
+                os.stat('raspi-link-display', dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return None
+        if parent_identity(os.fstat(fd)) != parent_identity(before) or parent_identity(parent.lstat()) != parent_identity(before):
             return None
         boot = (PROC_ROOT / 'sys/kernel/random/boot_id').read_bytes()
         if not re.fullmatch(rb'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n', boot):
             return None
-        return boot, stamp(before), None if entry is None else stamp(entry)
+        return boot, parent_identity(before), None if entry is None else stamp(entry)
     finally:
         os.close(fd)
 
