@@ -846,6 +846,19 @@ class NativeBoundedPrimitiveTests(unittest.TestCase):
         self.path = self.work/self._testMethodName
         self.path.mkdir(mode=0o700)
         self.statepath = self.path/(self.r['unit']+'.json')
+        self.r['spec'].update(binary=str(self.binary), project=str(self.work), config=str(self.path/'config'))
+
+        # Supply selected-build acquisition for the synthetic ELF only. Live FD
+        # hashing, path/closing checks and proof serialization remain real.
+        def fixture_evidence(deadline=None):
+            if deadline is not None:
+                self.m.bounded_remaining(deadline)
+            return (self.m.BOUNDED_ELF, 'a'*64, 'b'*64,
+                    str(self.binary), str(self.work), str(self.path/'config'))
+
+        self.accepted = fixture_evidence()
+        evidence = patch.object(self.m, 'bounded_build_evidence', side_effect=fixture_evidence)
+        evidence.start(); self.addCleanup(evidence.stop)
 
     @contextlib.contextmanager
     def child(self, extra=None):
