@@ -11,6 +11,8 @@ import re
 import secrets
 import shlex
 import shutil
+import errno
+import stat
 import subprocess
 import sys
 import time
@@ -47,12 +49,13 @@ def validate_unit(name):
     return name
 
 
-def unit_state(unit, *, deadline=None):
+def unit_state(unit, *, deadline=None, require_success=False):
     args = ["systemctl", "--user", "show", "--all", unit]
     args += ["--property=" + key for key in UNIT_PROPERTIES]
     result = command(args, check=False, **({"timeout": bounded_remaining(deadline)} if deadline is not None else {}))
     state = properties(result.stdout)
-    if result.returncode and state.get("LoadState") != "not-found":
+    if (require_success and (result.returncode or result.stderr.strip())
+            or result.returncode and state.get("LoadState") != "not-found"):
         raise LaunchError("Cannot query user manager: " + (result.stderr or result.stdout).strip())
     if "LoadState" not in state:
         raise LaunchError("User manager returned no unit state")
@@ -1152,7 +1155,153 @@ def bounded_snapshot(unit, record):
 
 
 
-def observation_processes(unit, record, owned):
+def cold_state_snapshot(unit):
+    """Absence only under trusted parent descriptors; never create state."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    parent = runtime_root()
+
+    def stamp(s):
+        return (s.st_dev, s.st_ino, s.st_uid, s.st_mode, s.st_ctime_ns, s.st_mtime_ns)
+
+    def trusted(s, mask):
+        return stat.S_ISDIR(s.st_mode) and s.st_uid == os.geteuid() and not s.st_mode & mask
+
+    before = parent.lstat()
+    if not trusted(before, 0o022):
+        return None
+    fd = os.open(parent, flags)
+    try:
+        if stamp(os.fstat(fd)) != stamp(before):
+            return None
+        try:
+            entry = os.stat('raspi-link-display', dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            entry = None
+        if entry is not None:
+            if not trusted(entry, 0o077):
+                return None
+            child = os.open('raspi-link-display', flags, dir_fd=fd)
+            try:
+                if stamp(os.fstat(child)) != stamp(entry):
+                    return None
+                names = os.listdir(child)
+                if unit + '.json' in names or any(n.endswith('.bounded-proof.json') for n in names):
+                    return None
+                if stamp(os.fstat(child)) != stamp(entry) or stamp(os.stat(
+                        'raspi-link-display', dir_fd=fd, follow_symlinks=False)) != stamp(entry):
+                    return None
+            finally:
+                os.close(child)
+        if stamp(os.fstat(fd)) != stamp(before) or stamp(parent.lstat()) != stamp(before):
+            return None
+        boot = (PROC_ROOT / 'sys/kernel/random/boot_id').read_bytes()
+        if not re.fullmatch(rb'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\n', boot):
+            return None
+        return boot, stamp(before), None if entry is None else stamp(entry)
+    finally:
+        os.close(fd)
+
+
+def cold_managed_binary():
+    settings = load_settings(Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config')))
+                             / 'raspi-link-display/launcher.json')
+    base = Path(settings.get('project') or BOUNDED_RELEASE_ROOT).expanduser()
+    binary = Path(settings.get('binary') or base / 'bin/link-pi-display').expanduser().resolve(strict=True)
+    # The recordless discovery classifier is bound to this exact basename.
+    if binary.name != 'link-pi-display':
+        return None
+    fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        s = os.fstat(fd)
+        if (not stat.S_ISREG(s.st_mode) or s.st_mode & 0o6000 or not s.st_mode & 0o111
+                or os.stat(binary, follow_symlinks=False) != s):
+            return None
+        return (binary, s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_ctime_ns)
+    finally:
+        os.close(fd)
+
+
+def cold_native_snapshot(unit, expected):
+    native = unit_state(unit, require_success=True)
+    if native != expected or cgroup_pids(native):
+        return None
+    state = cold_state_snapshot(unit)
+    binary = cold_managed_binary()
+    return (state, binary) if state is not None and binary is not None else None
+
+
+def cold_unloaded(unit, native):
+    return (native.get('Id') == unit and native.get('LoadState') == 'not-found'
+            and native.get('ActiveState') == 'inactive' and native.get('MainPID') == '0')
+
+
+def cold_process_facts(p):
+    raw = (p / 'status').read_bytes()
+    if len(raw) > 65536:
+        raise ValueError('Process status overflow')
+    uids = bounded_uids(raw)
+    gid = bounded_status_row(raw, 'Gid:').split()[1:]
+    parent = bounded_status_row(raw, 'PPid:').split()[1:]
+    if len(gid) != 4 or len(parent) != 1 or not all(x.isdecimal() for x in gid + parent):
+        raise ValueError('Invalid process credentials or parent')
+    txt = (p / 'stat').read_text()
+    name = txt.split('(', 1)[1].rsplit(')', 1)[0]
+    return (uids, tuple(map(int, gid)), int(parent[0]), name, int(start_ticks(txt)),
+            (p / 'cgroup').read_text().splitlines(), (p / 'cmdline').read_bytes())
+
+
+def cold_denied_exclusion(p, original_stat, membership, argv, managed):
+    child = cold_process_facts(p)
+    uid, gids, ppid, name, ticks, groups, raw = child
+    if (uid != (os.getuid(),) * 4 or ticks != int(start_ticks(original_stat))
+            or groups != membership or raw.split(b'\0') != argv
+            or name != original_stat.split('(', 1)[1].rsplit(')', 1)[0]):
+        raise LaunchError('Process changed during cold discovery: ' + p.name)
+
+    def file_facts(path):
+        s = path.stat()
+        return s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_ctime_ns
+
+    # Do not resolve a PATH-dependent process title to an unrelated disk file.
+    arg0 = Path(os.fsdecode(argv[0]))
+    rg, eg, sg, fg = gids
+    if rg == eg == fg == os.getgid() and sg != eg and arg0.is_absolute() and arg0.name == name:
+        own = bounded_status_row((PROC_ROOT / 'self/status').read_bytes(), 'Groups:').split()[1:]
+        if not all(x.isdecimal() for x in own):
+            raise ValueError('Invalid caller groups')
+        if sg not in map(int, own):
+            try:
+                image = file_facts(arg0)
+                if (image[:2] != managed[1:3] and stat.S_ISREG(image[2])
+                        and image[2] & 0o2000 and not image[2] & 0o022 and image[3:5] == (0, sg)
+                        and file_facts(arg0) == image and cold_process_facts(p) == child):
+                    return True
+            except OSError:
+                return False
+
+    ssh_names = {'sshd', 'sshd-session'}
+    ssh = name in ssh_names and raw.startswith((b'sshd: ', b'sshd-session: '))
+    pam = (name == '(sd-pam)' and raw in (b'(sd-pam)', b'(sd-pam)\0')
+           and groups[0].endswith('/user@{}.service/init.scope'.format(os.getuid())))
+    if ppid <= 1 or not (ssh or pam):
+        return False
+    parent = PROC_ROOT / str(ppid)
+    pr = cold_process_facts(parent)
+    if pr[4] > ticks:
+        return False
+    if ssh:
+        valid = pr[0] == (0,) * 4 and pr[3] in ssh_names
+    else:
+        exe = parent / 'exe'
+        path = os.readlink(exe)
+        image = file_facts(exe)
+        valid = (pr[5] == groups and path in ('/usr/lib/systemd/systemd', '/lib/systemd/systemd')
+                 and stat.S_ISREG(image[2]) and image[3] == 0 and not image[2] & 0o022
+                 and os.readlink(exe) == path and file_facts(exe) == image)
+    return valid and cold_process_facts(parent) == pr and cold_process_facts(p) == child
+
+
+def observation_processes(unit, record, owned, *, cold_binary=None):
     """Strict, bounded same-user scan. Diagnostic evidence NEVER grants control.
 
     Inspect membership even after systemd forgets the group. A unit-named
@@ -1211,7 +1360,7 @@ def observation_processes(unit, record, owned):
                     try:
                         (p / "exe").stat()
                         os.readlink(str(p / "exe"))
-                    except PermissionError:
+                    except PermissionError as exc:
                         if relevant:
                             raise LaunchError("Cannot inspect native candidate identity for PID " + p.name)
                         if (start_ticks((p / "stat").read_text()) != start_ticks(stat_text)
@@ -1220,6 +1369,9 @@ def observation_processes(unit, record, owned):
                             raise LaunchError("Process changed during discovery: " + p.name)
                         if credentials() != uids:
                             raise LaunchError('Process credentials changed during discovery')
+                        if (cold_binary is not None and exc.errno == errno.EACCES
+                                and cold_denied_exclusion(p, stat_text, membership, argv, cold_binary)):
+                            continue
                         found.coverage["complete"] = False
                         found.coverage["limitations"].append({"pid": pid, "reason": "Executable permission denied for discovery-unrelated process; hidden image conflict not excluded"})
                         continue
@@ -1231,11 +1383,13 @@ def observation_processes(unit, record, owned):
                 if pid in owned:
                     continue
                 pinned = record and record["identity"] and same_executable_identity(record["identity"], identity)
+                managed_image = (cold_binary is not None
+                                 and (identity['exe_device'], identity['exe_inode']) == cold_binary[1:3])
                 raw = identity["executable"]
                 # Strip exactly one kernel annotation only for an unlinked inode.
                 image = raw[:-10] if identity["exe_unlinked"] and raw.endswith(" (deleted)") else raw
                 match = Path(image).name == binary.name or any(Path(os.fsdecode(a)).name == binary.name for a in argv[:2] if a)
-                if pinned or group_match or match:
+                if pinned or group_match or match or managed_image:
                     found.append({"pid": pid, "kind": "owned" if pinned else "conflict"})
             except FileNotFoundError:
                 # Only a disappeared PID is a benign race; denied/live reads fail.
@@ -1266,6 +1420,7 @@ def observe(unit):
         state = unit_state(unit)
         record = read_state(state_path(unit))
         proof_open = bounded_snapshot(unit, record)
+        cold_open = cold_native_snapshot(unit, state) if record is None and cold_unloaded(unit, state) else None
         pid = int(state.get("MainPID") or 0)
         identity = process_identity(pid) if pid else None
         if pid and identity is None:
@@ -1288,7 +1443,8 @@ def observe(unit):
             group_state = dict(state, LoadState="loaded", ControlGroup=record["provenance"]["control_group"])
         live = cgroup_pids(group_state, deadline=time.monotonic() + 3)
         try:
-            scanned = observation_processes(unit, record, set(live) if authenticated else set())
+            scanned = observation_processes(unit, record, set(live) if authenticated else set(),
+                                            **({'cold_binary': cold_open[1]} if cold_open else {}))
         except LaunchError as exc:
             partial = getattr(exc, 'discovery', None)
             if partial is not None and any(p['kind'] == 'conflict' for p in partial):
@@ -1327,7 +1483,14 @@ def observe(unit):
         final_identity = process_identity(pid) if pid else None
         final_record = read_state(state_path(unit))
         changed = final_state != state or (pid and final_identity != identity) or final_record != record
-        if liveness == 'stopped':
+        never_started_cold_boot = (liveness == 'stopped' and cold_open is not None and not changed
+                                   and coverage['complete'] and not scanned and not live
+                                   and cold_native_snapshot(unit, final_state) == cold_open)
+        if never_started_cold_boot:
+            ownership = 'unverified'
+            claim_scope = 'never-started cold boot'
+            reasons.append('Unloaded native unit, absent launch history and complete conflict discovery')
+        elif liveness == 'stopped':
             # Final bounded policy must follow EVERY closing fact. Old complete
             # image scanning cannot upgrade a custom/legacy/missing-proof launch.
             if changed or proof_open is None or proof_close != proof_open:

@@ -605,14 +605,14 @@ class BoundedObservationTests(unittest.TestCase):
             self.assertEqual(self.m.observe(self.record()['unit'])['observed_liveness'],'stopped')
             for mock in (producer,reconcile,lock,publish): mock.assert_not_called()
 
-    def test_missing_proof_custom_legacy_no_record_never_stopped(self):
+    def test_missing_proof_custom_legacy_or_unverified_cold_boot_never_stopped(self):
         for coverage in (True,False):
             for kind in ('custom','legacy','no-record'):
                 r = self.record()
                 if kind == 'legacy': r['provenance'] = {'kind':'verified-legacy','invocation_id':r['invocation_id'],'identity':r['identity'],'control_group':'/user.slice/test.service'}
                 scanned = self.m.ProcessDiscovery()
                 scanned.coverage = {'complete':coverage,'limitations':[] if coverage else [{'reason':'denied'}]}
-                with self.subTest(kind=kind,coverage=coverage), self.facts(state={'Id':r['unit'],'LoadState':'not-found','MainPID':'0','ActiveState':'inactive'},record=r,pids=[],scanned=scanned) as f, patch.object(self.m,'bounded_proof_read',side_effect=FileNotFoundError):
+                with self.subTest(kind=kind,coverage=coverage), self.facts(state={'Id':r['unit'],'LoadState':'not-found','MainPID':'0','ActiveState':'inactive'},record=r,pids=[],scanned=scanned) as f, patch.object(self.m,'bounded_proof_read',side_effect=FileNotFoundError), patch.object(self.m,'cold_state_snapshot',return_value=None):
                     if kind == 'no-record': f['read_state'].return_value = None
                     self.assertEqual(self.m.observe(r['unit'])['observed_liveness'],'unknown')
 

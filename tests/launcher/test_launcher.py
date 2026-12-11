@@ -1055,6 +1055,141 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             self.assertIn("Unrecognized native service state", err.getvalue())
 
+    def test_cold_boot_cli_with_native_input_fixtures(self):
+        """Exercise main -> observe -> real fixture readers, never a desktop."""
+        import errno
+        import subprocess
+        from types import SimpleNamespace
+
+        cases = {
+            'absent': 3, 'empty': 3, 'three-exclusions': 3,
+            'parent-link': 1, 'parent-owner': 1, 'parent-mode': 1, 'state-link': 1,
+            'state-drift': 1, 'manager-drift': 1, 'record-drift': 1,
+            'orphan': 1, 'prior-record': 1, 'loaded-failed': 1, 'stray-link': 1,
+            'manager-error': 1, 'binary-missing': 1, 'dumpable-denied': 1,
+            'setgid-uniform': 1, 'setgid-inherited': 1, 'setgid-group-member': 1,
+            'setgid-non-root': 1, 'setgid-no-bit': 1, 'setgid-wrong-group': 1,
+            'sshd-adopted': 1, 'sshd-non-root': 1, 'pam-wrong-scope': 1,
+            'pam-wrong-parent': 1,
+        }
+        for case, expected in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                proc = root / 'proc'; proc.mkdir()
+                boot = proc / 'sys/kernel/random'; boot.mkdir(parents=True)
+                (boot / 'boot_id').write_text('12345678-1234-1234-1234-123456789abc\n')
+                (proc / 'self').mkdir()
+                (proc / 'self/status').write_text('Groups:\t1000 111\n' if case == 'setgid-group-member' else 'Groups:\t1000\n')
+                runtime = root / 'runtime'; runtime.mkdir(mode=0o700)
+                state = runtime / 'raspi-link-display'
+                unit = self.record()['unit']
+                record = state / (unit + '.json')
+                if case in ('empty', 'orphan', 'prior-record'):
+                    state.mkdir(mode=0o700)
+                if case == 'orphan':
+                    (state / (unit + '.bounded-proof.json')).write_bytes(b'orphan')
+                if case == 'prior-record':
+                    record.write_text(json.dumps(self.record()))
+                if case == 'parent-link':
+                    runtime.rename(root / 'actual'); runtime.symlink_to(root / 'actual')
+                if case == 'parent-mode':
+                    runtime.chmod(0o770)
+                if case == 'state-link':
+                    state.symlink_to(runtime)
+                binary = root / 'bin/link-pi-display'; binary.parent.mkdir()
+                if case != 'binary-missing':
+                    binary.write_bytes(b'fixture'); binary.chmod(0o700)
+                agent = root / 'ssh-agent'; agent.write_bytes(b'fixture')
+                init = '/user.slice/user-1000.slice/user@1000.service/init.scope'
+                normal = '/user.slice/user-1000.slice/session-1.scope'
+                denied = set()
+
+                def pid(n, name, parent, argv, group=normal, uid=1000, gids='1000 1000 1000 1000', deny=False):
+                    p = proc / str(n); p.mkdir()
+                    (p / 'status').write_text(f'Uid:\t{uid} {uid} {uid} {uid}\nGid:\t{gids}\nPPid:\t{parent}\n')
+                    (p / 'stat').write_text(f'{n} ({name}) S ' + '0 ' * 18 + str(n))
+                    (p / 'cgroup').write_text('0::' + group + '\n')
+                    (p / 'cmdline').write_bytes(argv)
+                    if deny:
+                        denied.add(p / 'exe')
+                    return p
+
+                if case == 'three-exclusions' or case.startswith('setgid-'):
+                    gids = {'setgid-uniform': '1000 1000 1000 1000',
+                            'setgid-inherited': '1000 111 111 111'}.get(case, '1000 1000 111 1000')
+                    pid(101, 'ssh-agent', 1, os.fsencode(agent) + b'\0-s\0', gids=gids, deny=True)
+                if case == 'three-exclusions' or case.startswith('sshd-'):
+                    pid(102, 'sshd', 1, b'/usr/sbin/sshd\0', uid=1000 if case == 'sshd-non-root' else 0)
+                    pid(103, 'sshd', 1 if case == 'sshd-adopted' else 102, b'sshd: pi@pts/0\0', deny=True)
+                if case == 'three-exclusions' or case.startswith('pam-'):
+                    pid(104, 'systemd', 1, b'/usr/lib/systemd/systemd\0', group=init, uid=0)
+                    pid(105, '(sd-pam)', 104, b'(sd-pam)\0', group=normal if case == 'pam-wrong-scope' else init, deny=True)
+                if case == 'dumpable-denied':
+                    pid(106, 'unrelated', 1, b'/unrelated\0', deny=True)
+                if case == 'stray-link':
+                    p = pid(107, 'link-pi-display', 1, os.fsencode(binary) + b'\0'); (p / 'exe').symlink_to(binary)
+
+                original_stat, original_lstat, original_link = Path.stat, Path.lstat, os.readlink
+
+                def artifact(mode, uid, gid, ino):
+                    return SimpleNamespace(st_mode=mode, st_uid=uid, st_gid=gid,
+                                           st_dev=1, st_ino=ino, st_ctime_ns=1)
+
+                def file_stat(p, *args, **kw):
+                    if p in denied:
+                        raise PermissionError(errno.EACCES, 'controlled executable denial')
+                    if p == agent:
+                        return artifact(0o100755 if case == 'setgid-no-bit' else 0o102755,
+                                        1000 if case == 'setgid-non-root' else 0,
+                                        222 if case == 'setgid-wrong-group' else 111, 1)
+                    if p == proc / '104/exe':
+                        return artifact(0o100755, 0, 0, 2)
+                    return original_stat(p, *args, **kw)
+
+                def lstat(p):
+                    if p == runtime and case == 'parent-owner':
+                        return artifact(0o040700, os.geteuid() + 1, 0, 3)
+                    return original_lstat(p)
+
+                def readlink(p, *args, **kw):
+                    if Path(p) == proc / '104/exe':
+                        return '/not-systemd' if case == 'pam-wrong-parent' else '/usr/lib/systemd/systemd'
+                    return original_link(p, *args, **kw)
+
+                queries = []
+
+                def manager(args, **kw):
+                    self.assertEqual(args[:5], ['systemctl', '--user', 'show', '--all', unit])
+                    queries.append(args)
+                    if len(queries) == 3 and case in ('state-drift', 'record-drift'):
+                        state.mkdir(mode=0o700)
+                        if case == 'record-drift':
+                            record.write_text(json.dumps(self.record()))
+                    drift = case == 'manager-drift' and len(queries) >= 3
+                    native = ('loaded', 'failed') if drift or case == 'loaded-failed' else ('not-found', 'inactive')
+                    data = f'Id={unit}\nLoadState={native[0]}\nActiveState={native[1]}\nMainPID=0\nExecStop=\nExecStopPost=\n'
+                    failure = case == 'manager-error'
+                    return subprocess.CompletedProcess(args, int(failure), data, 'bus error' if failure else '')
+
+                with self.output_capture() as (out, err), contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(self.m.os, 'getuid', return_value=1000))
+                    for key, value in {'runtime_root': runtime, 'unified_cgroup_mount': root}.items():
+                        stack.enter_context(patch.object(self.m, key, return_value=value))
+                    for key, value in {'PROC_ROOT': proc, 'BOUNDED_RELEASE_ROOT': root}.items():
+                        stack.enter_context(patch.object(self.m, key, value))
+                    stack.enter_context(patch.dict(os.environ, {'XDG_CONFIG_HOME': str(root / 'config')}))
+                    stack.enter_context(patch.object(self.m.os, 'getgid', return_value=1000))
+                    stack.enter_context(patch.object(self.m, 'command', side_effect=manager))
+                    stack.enter_context(patch.object(Path, 'stat', file_stat))
+                    stack.enter_context(patch.object(Path, 'lstat', lstat))
+                    stack.enter_context(patch.object(os, 'readlink', readlink))
+                    self.assertEqual(self.m.main(['status', '--is-active', '--unit', unit]), expected, err.getvalue())
+                    self.assertEqual(out.getvalue(), '')
+                    if expected == 3:
+                        self.assertEqual(err.getvalue(), '')
+                        self.assertEqual(len(queries), 4)
+                        self.assertEqual(state.exists(), case == 'empty')
+
     def test_is_active_preserves_unproven_absence_and_acquisition_errors(self):
         # Empty cgroups and a missing/stopped/failed unit alone are NOT a valid
         # absence proof. Execute real observe/require_observation, never mock success.
